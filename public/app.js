@@ -140,6 +140,28 @@
     }
   }
 
+  function allStockResults(floors) {
+    const grouped = new Map();
+    floors.forEach((floor) => floor.racks.forEach((rack) => rack.boxes.forEach((box) => {
+      const key = [box.item_name, box.size, box.color].map((value) => String(value || '').normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '').toLowerCase()).join('\u0000');
+      let result = grouped.get(key);
+      if (!result) {
+        result = { item_name: box.item_name, size: box.size, color: box.color, quantity: 0, locations: [] };
+        grouped.set(key, result);
+      }
+      result.quantity += box.quantity;
+      result.locations.push({
+        box_id: box.id, box_code: box.box_code, quantity: box.quantity,
+        location_code: formatLocationText(floor, rack, rack.levels.find((level) => level.id === box.level_id),
+          rack.columns.find((column) => column.id === box.column_id)),
+        building_id: floor.building.id, floor_id: floor.id, rack_id: rack.id,
+        level_id: box.level_id, column_id: box.column_id
+      });
+    })));
+    return [...grouped.values()].map((result, index) => ({ ...result, result_number: index + 1 }));
+  }
+
   function persistWorkspaceSelection() {
     const route = state.selectedRackId
       ? `#find/rack/${state.selectedRackId}${state.selectedSlot ? `/slot/${state.selectedSlot.levelId}/${state.selectedSlot.columnId}` : ''}`
@@ -267,6 +289,7 @@
 
   function renderFind() {
     const floors = allFloors();
+    if (!state.query?.trim()) state.results = allStockResults(floors);
     const availableFloors = floors.filter((floor) => !state.buildingFilter || String(floor.building_id) === String(state.buildingFilter));
     const focusedFloor = availableFloors.find((floor) => floor.id === state.focusFloorId) || floors.find((floor) => floor.id === state.focusFloorId) || availableFloors[0] || floors[0];
     const rackSelected = focusedFloor && allRacks(focusedFloor).find((rack) => rack.id === state.selectedRackId);
@@ -282,6 +305,7 @@
         state.stockFilter === 'low' ? result.quantity > 0 && result.quantity < 10 : true
     );
     const colors = [...new Set(floors.flatMap((floor) => floor.racks.flatMap((rack) => rack.boxes.map((box) => box.color).filter(Boolean))))].sort();
+    const hasInput = Boolean(state.query && state.query.trim());
     const hasSearched = Boolean(state.query && state.query.trim().length >= 2);
     return `
       <div class="workspace-grid">
@@ -301,13 +325,13 @@
                 ${[['all', 'All'], ['in-stock', 'In stock'], ['low', 'Low'], ['empty', 'Empty']].map(([value, label]) => `<option value="${value}" ${state.stockFilter === value ? 'selected' : ''}>${label}</option>`).join('')}
               </select></label>
             </div>
-            <div class="results-heading"><h2>Parts</h2><span>${state.stockFilter === 'empty' ? emptySlots.length : hasSearched ? displayResults.length : ''}</span></div>
+            <div class="results-heading"><h2>Parts</h2><span>${state.stockFilter === 'empty' ? emptySlots.length : displayResults.length}</span></div>
             <div class="table-scroll">
               <table class="data-table result-table">
                 <thead><tr><th scope="col">Part</th><th scope="col">Size</th><th scope="col">Colour</th><th scope="col" class="numeric">Qty</th><th scope="col">Locations</th></tr></thead>
                 <tbody>${state.stockFilter === 'empty'
                   ? emptySlots.map(renderEmptySlotCard).join('') || '<tr><td class="empty-row" colspan="5">No empty slots on this floor.</td></tr>'
-                  : displayResults.map(renderResult).join('') || `<tr><td class="empty-row" colspan="5">${hasSearched ? `No parts match "${escapeHtml(state.query)}".` : 'Search for a part or scan a box label.'}</td></tr>`}
+                  : displayResults.map(renderResult).join('') || `<tr><td class="empty-row" colspan="5">${hasSearched ? `No parts match "${escapeHtml(state.query)}".` : hasInput ? 'Enter at least 2 characters to search.' : 'No parts match these filters.'}</td></tr>`}
                 </tbody>
               </table>
             </div>
@@ -345,26 +369,25 @@
   }
 
   function renderDetailColumn(floor, rack) {
+    if (!rack) return `<section class="detail-column" aria-label="Location details"><p class="empty-note">Select a part or a slot.</p></section>`;
     const slot = getSelectedSlot(rack);
     const box = slot?.box;
-    const locationCode = slot ? formatLocationText(floor, rack, slot.level, slot.column) : rack ? `${floor.building.code} · ${floor.code} · ${rack.code}` : floor ? `${floor.building.code} · ${floor.code}` : 'Warehouse location';
-    const status = box ? box.quantity < 10 ? `Low stock (${box.quantity})` : 'In stock' : slot ? 'Empty' : 'Select a location';
-    const capacity = rack ? getCapacity(rack) : { used: 0, total: 0, percent: 0 };
+    const locationCode = slot ? formatLocationText(floor, rack, slot.level, slot.column) : `${floor.building.code} · ${floor.code} · ${rack.code}`;
+    const status = box ? box.quantity > 0 && box.quantity < 10 ? `Low stock (${box.quantity})` : 'In stock' : slot ? 'Empty' : '';
+    const capacity = getCapacity(rack);
     const tab = state.detailTab === 'timeline' ? 'history' : state.detailTab || 'location';
     return `<section class="detail-column ${rack ? 'detail-open' : ''}" aria-label="Location details">
       <header class="detail-header">
         <button type="button" class="mobile-back text-button" data-action="detail-back">← Results</button>
-        <div class="detail-heading"><h2 class="location">${escapeHtml(locationCode)}</h2><p class="status-text ${box ? box.quantity < 10 ? 'low' : 'in-stock' : ''}">${status}</p>
-        ${box ? `<p class="box-summary">Box ${escapeHtml(box.box_code)} · ${escapeHtml(box.item_name)} · updated ${escapeHtml(new Date(box.updated_at).toLocaleString())} by ${escapeHtml(state.user.username)}</p>` : ''}</div>
-        <div class="detail-header-actions">${box && canWrite() ? `<button class="button secondary" data-action="edit-box" data-box="${box.id}">Edit</button><button class="button secondary" data-action="move-box" data-box="${box.id}">Move</button><button class="button secondary" data-action="print-label" data-box="${box.id}">Print label</button><button class="text-button danger" data-action="clear-box" data-box="${box.id}">Clear slot</button>` : slot && canWrite() ? `<button class="button primary" data-action="add-location">Add box</button>` : ''}</div>
+        <div class="detail-heading"><h2 class="location">${escapeHtml(locationCode)}</h2>${status ? `<p class="status-text ${box ? box.quantity > 0 && box.quantity < 10 ? 'low' : 'in-stock' : ''}">${escapeHtml(status)}</p>` : ''}</div>
       </header>
       <nav class="detail-tabs" aria-label="Location detail tabs">
         ${['location', 'box', 'history'].map((name) => `<button class="${tab === name ? 'active' : ''}" data-action="detail-tab" data-tab="${name}">${name === 'box' ? 'Box' : name[0].toUpperCase() + name.slice(1)}</button>`).join('')}
       </nav>
       <div class="detail-content">
         ${tab === 'location' ? renderLocationTab(floor, rack, slot, capacity) : ''}
-        ${tab === 'box' ? renderBoxTab(rack) : ''}
-        ${tab === 'history' ? `<section class="detail-section"><h3>Slot history</h3>${state.timeline.length ? renderTimeline(state.timeline) : '<div class="empty-note">Select a slot to load its history.</div>'}</section>` : ''}
+        ${tab === 'box' ? renderBoxTab(rack, slot) : ''}
+        ${tab === 'history' ? slot ? `<section class="detail-section"><h3>Slot history</h3>${state.timeline.length ? renderTimeline(state.timeline) : '<div class="empty-note">No recorded changes.</div>'}</section>` : '<p class="empty-note">Select a slot first.</p>' : ''}
       </div>
     </section>`;
   }
@@ -385,7 +408,7 @@
   }
 
   function formatLocationText(floor, rack, level, column) {
-    return `${floor.building.code} · ${floor.code} · ${rack.code}-C${column.idx}-${levelLetter(level.idx)}`;
+    return `${floor.building?.code || floor.building_code} · ${floor.code} · ${rack.code}-C${column.idx}-${levelLetter(level.idx)}`;
   }
 
   function renderLocationTab(floor, rack, slot, capacity) {
@@ -396,16 +419,29 @@
       <div class="floor-strip">${allFloors().map((entry) => `<button class="floor-button ${entry.id === floor.id ? 'active' : ''}" data-action="focus-floor" data-floor="${entry.id}">${escapeHtml(entry.building.code)} · ${escapeHtml(entry.code)}</button>`).join('')}</div>
     </section>`;
     return `<section class="detail-section">
-      <p class="rack-capacity">Rack ${escapeHtml(rack.code)}: ${capacity.used} of ${capacity.total} slots used</p>
+      <p class="rack-capacity">${capacity.used} of ${capacity.total} slots used</p>
       <div class="rack-toolbar"><button class="button secondary" data-action="clear-rack">Floor plan</button></div>
       ${renderRack(rack, floor, false)}
     </section>
     ${slot?.box ? renderOtherLocations(slot.box, rack) : ''}`;
   }
 
-  function renderBoxTab(rack) {
-    if (!rack) return '<div class="empty-note">Select a rack to view its boxes.</div>';
-    return `<section class="detail-section box-detail-section">${renderRackDetails(rack)}${renderSlotDetails(rack)}</section>`;
+  function renderBoxTab(rack, slot) {
+    if (!slot) return '<p class="empty-note">Select a slot first.</p>';
+    if (!slot.box) return `<section class="detail-section box-detail-section"><p class="empty-note">Empty slot.</p>${canWrite() ? '<button class="button primary" data-action="add-location">Add box</button>' : ''}</section>`;
+    const box = slot.box;
+    return `<section class="detail-section box-detail-section">
+      <table class="detail-table"><tbody>
+        <tr><th scope="row">Box code</th><td class="location">${escapeHtml(box.box_code)}</td></tr>
+        <tr><th scope="row">Part</th><td>${escapeHtml(box.item_name)}</td></tr>
+        <tr><th scope="row">Size</th><td>${escapeHtml(box.size || '—')}</td></tr>
+        <tr><th scope="row">Colour</th><td>${escapeHtml(box.color || '—')}</td></tr>
+        <tr><th scope="row">Quantity</th><td class="quantity">${escapeHtml(box.quantity)}</td></tr>
+        <tr><th scope="row">Updated by</th><td>${escapeHtml(box.updated_by || 'system')}</td></tr>
+        <tr><th scope="row">Updated at</th><td class="timestamp">${escapeHtml(formatDateTime(box.updated_at))}</td></tr>
+      </tbody></table>
+      ${canWrite() ? `<div class="box-actions"><button class="button secondary" data-action="edit-box" data-box="${box.id}">Edit</button><button class="button secondary" data-action="move-box" data-box="${box.id}">Move</button><button class="button secondary" data-action="print-label" data-box="${box.id}">Print label</button></div>` : ''}
+    </section>`;
   }
 
   function renderOtherLocations(box) {
@@ -438,24 +474,23 @@
     const boxIndex = new Map((rack.boxes || []).map((box) => [`${box.level_id}-${box.column_id}`, box]));
     const matches = new Set(state.results.flatMap((result) => result.locations.map((location) => location.box_id)));
     const showRemovalControls = state.route === 'manage' && state.manageSelection?.kind === 'rack';
-    return `<div class="rack-grid-wrap"><table class="rack-grid" aria-label="Rack ${escapeHtml(rack.code)} shelving">
-      <caption>${escapeHtml(rack.code)}</caption>
+    return `<div class="rack-grid-wrap"><table class="rack-grid" style="min-width: ${56 + columns.length * 96}px" aria-label="Rack ${escapeHtml(rack.code)} shelving">
       <thead><tr><th scope="col">Level</th>${columns.map((column) => {
         const boxCount = (rack.boxes || []).filter((box) => box.column_id === column.id).length;
-        return `<th scope="col" class="numeric">${column.idx}${showRemovalControls ? `<button class="header-remove" type="button" data-action="delete-layout" data-kind="columns" data-id="${column.id}" ${boxCount ? 'disabled' : ''} title="${boxCount ? `Remove the ${boxCount} boxes first` : `Remove column ${column.idx}`}">×</button>` : ''}</th>`;
+        return `<th scope="col" class="numeric">${column.idx}${showRemovalControls ? `<button class="header-remove" type="button" data-action="delete-layout" data-kind="columns" data-id="${column.id}" ${boxCount ? 'disabled' : ''} title="${boxCount ? `Remove the ${boxCount} boxes first` : `Remove column ${column.idx}`}">Remove</button>` : ''}</th>`;
       }).join('')}</tr></thead>
       <tbody>${levels.slice().reverse().map((level) => {
         const boxCount = (rack.boxes || []).filter((box) => box.level_id === level.id).length;
-        return `<tr><th scope="row">${escapeHtml(levelLetter(level.idx))}${showRemovalControls ? `<button class="header-remove" type="button" data-action="delete-layout" data-kind="levels" data-id="${level.id}" ${boxCount ? 'disabled' : ''} title="${boxCount ? `Remove the ${boxCount} boxes first` : `Remove level ${levelLetter(level.idx)}`}">×</button>` : ''}</th>${columns.map((column) => {
+        return `<tr><th scope="row">${escapeHtml(levelLetter(level.idx))}${showRemovalControls ? `<button class="header-remove" type="button" data-action="delete-layout" data-kind="levels" data-id="${level.id}" ${boxCount ? 'disabled' : ''} title="${boxCount ? `Remove the ${boxCount} boxes first` : `Remove level ${levelLetter(level.idx)}`}">Remove</button>` : ''}</th>${columns.map((column) => {
         const box = boxIndex.get(`${level.id}-${column.id}`);
         const matched = box && matches.has(box.id);
         const changed = changedIds.includes(`${level.id}-${column.id}`);
         const selected = state.selectedSlot?.levelId === level.id && state.selectedSlot?.columnId === column.id;
-        const itemLabel = box ? shortLabel(box.item_name) : '';
+        const itemLabel = box ? box.item_name : '';
         return `<td class="${box && box.quantity > 0 && box.quantity < 10 ? 'low-stock-cell' : ''} ${selected ? 'selected-cell' : ''}">
           <button type="button" class="rack-cell ${matched ? 'matched' : ''} ${historical ? 'historical-cell' : ''}" data-action="${historical ? 'history-slot-select' : 'slot-select'}" data-level="${level.id}" data-column="${column.id}" data-rack="${rack.id}" aria-label="${box ? `${escapeHtml(box.item_name)} quantity ${box.quantity}` : 'Empty slot'} column ${column.idx}, level ${escapeHtml(levelLetter(level.idx))}" title="${escapeHtml(box ? `${box.item_name} · ${box.quantity} · ${box.box_code}` : 'Empty slot')} · ${escapeHtml(floor.code)} · ${escapeHtml(rack.code)}-C${column.idx}-${levelLetter(level.idx)}">
             ${changed ? '<span class="changed-mark" aria-label="Changed">●</span>' : ''}
-            ${box ? `<span class="slot-box-code">${escapeHtml(box.box_code)}</span><span class="slot-name">${escapeHtml(itemLabel)}</span><span class="slot-qty">${escapeHtml(box.quantity)}</span>` : ''}
+            ${box ? `<span class="slot-box-code">${escapeHtml(box.box_code)}</span><span class="slot-name">${escapeHtml(itemLabel)}</span><span class="slot-qty">${escapeHtml(box.quantity)}${box.quantity > 0 && box.quantity < 10 ? '<span class="slot-stock-label">Low</span>' : ''}</span>` : '<span class="slot-empty">Empty</span>'}
           </button>
         </td>`;
       }).join('')}</tr>`;
@@ -496,7 +531,7 @@
       <tr><th scope="row">Part</th><td>${escapeHtml(box.item_name)}</td></tr>
       <tr><th scope="row">Size / colour</th><td>${escapeHtml([box.size, box.color].filter(Boolean).join(' · ') || 'No size or color')}</td></tr>
       <tr><th scope="row">Quantity</th><td class="quantity">${escapeHtml(box.quantity)}</td></tr>
-      <tr><th scope="row">Updated</th><td class="timestamp">${escapeHtml(new Date(box.updated_at).toLocaleString())}</td></tr>
+      <tr><th scope="row">Updated</th><td class="timestamp">${escapeHtml(formatDateTime(box.updated_at))}</td></tr>
       ${previous ? `<tr><th scope="row">Previous</th><td>${escapeHtml(previous.before.item_name)} · ${escapeHtml(previous.before.quantity)}</td></tr>` : ''}</tbody></table>
       <button class="button secondary" data-action="load-timeline" data-level="${level.id}" data-column="${column.id}">History</button>`;
   }
@@ -504,7 +539,7 @@
   function renderTimeline(events) {
     if (!events.length) return '<p class="empty-note">No recorded changes.</p>';
     return `<div class="table-scroll"><table class="data-table"><thead><tr><th scope="col">Time</th><th scope="col">User</th><th scope="col">Action</th><th scope="col">Change</th></tr></thead>
-      <tbody>${events.map((event) => `<tr><td class="timestamp">${escapeHtml(new Date(event.at).toLocaleString())}</td>
+      <tbody>${events.map((event) => `<tr><td class="timestamp">${escapeHtml(formatDateTime(event.at))}</td>
       <td>${escapeHtml(event.username || 'system')}</td><td>${escapeHtml(event.action)}</td><td>${escapeHtml(eventSummary(event))}</td></tr>`).join('')}</tbody></table></div>`;
   }
   function eventSummary(event) {
@@ -524,8 +559,8 @@
           <div class="tree-heading"><h2>Locations</h2>${canWrite() ? '<button class="text-button" type="button" data-action="new-building">Add building</button>' : ''}</div>
           ${state.layout.buildings.map((building) => renderBuilding(building, selected)).join('') || '<p class="empty-note">No buildings yet.</p>'}
           ${canWrite() && (state.newBuildingOpen || !state.layout.buildings.length) ? `<form class="form-grid" data-form="add-building">
-            <label>Name <span class="required">*</span><input name="name" required maxlength="60"></label>
-            <label>Building code (e.g. B1) <span class="required">*</span><input name="code" required maxlength="12"></label>
+            <label><span>Name <span class="required">*</span></span><input name="name" required maxlength="60"></label>
+            <label><span>Building code (e.g. B1) <span class="required">*</span></span><input name="code" required maxlength="12"></label>
             <div class="form-actions"><button class="button primary">Add building</button><button class="text-button" type="button" data-action="close-building-form">Cancel</button></div></form>` : ''}
         </aside>
         <section class="manage-details">${renderManageDetails(selected)}</section>
@@ -583,7 +618,7 @@
         <button class="button secondary" data-action="add-column" data-rack="${rack.id}">Add column</button>
         <button class="text-button danger" data-action="delete-layout" data-kind="racks" data-id="${rack.id}">Delete rack</button></div></div>
         <form class="form-row" data-form="update-rack" data-id="${rack.id}">
-          <label>Rack code <span class="required">*</span><input name="code" value="${escapeHtml(rack.code)}" maxlength="12" required></label>
+          <label><span>Rack code <span class="required">*</span></span><input name="code" value="${escapeHtml(rack.code)}" maxlength="12" required></label>
           <button class="button primary">Save</button></form>
         ${renderRack(rack, floor, false)}`;
     }
@@ -598,15 +633,15 @@
     return `<div class="detail-heading"><h2>${selectedFloor ? 'Floor' : 'Building'}: ${escapeHtml(entity.name)}</h2>
       <button class="text-button danger" data-action="delete-layout" data-kind="${kind}" data-id="${entity.id}">Delete ${selectedFloor ? 'floor' : 'building'}</button></div>
       <form class="form-row" data-form="update-location" data-kind="${kind}" data-id="${entity.id}">
-        <label>Name <span class="required">*</span><input name="name" value="${escapeHtml(entity.name)}" maxlength="60" required></label>
-        <label>Code <span class="required">*</span><input name="code" value="${escapeHtml(entity.code)}" maxlength="12" required></label>
+        <label><span>Name <span class="required">*</span></span><input name="name" value="${escapeHtml(entity.name)}" maxlength="60" required></label>
+        <label><span>Code <span class="required">*</span></span><input name="code" value="${escapeHtml(entity.code)}" maxlength="12" required></label>
         <button class="button primary">Save</button></form>
       <div class="section-title"><h3>${selectedFloor ? 'Racks' : 'Floors'}</h3></div>
       <div class="table-scroll"><table class="data-table"><thead><tr><th scope="col">${selectedFloor ? 'Rack' : 'Floor'}</th><th scope="col">Layout</th><th scope="col">Actions</th></tr></thead>
       <tbody>${childRows || `<tr><td class="empty-row" colspan="3">No ${selectedFloor ? 'racks' : 'floors'} yet.</td></tr>`}</tbody></table></div>
       ${canWrite() ? selectedFloor
-        ? `<form class="form-row" data-form="add-rack" data-floor="${selectedFloor.id}"><label>Rack code (e.g. R1) <span class="required">*</span><input name="code" maxlength="12" required></label><button class="button primary">Add rack</button></form>`
-        : `<form class="form-row" data-form="add-floor" data-building="${building.id}"><label>Floor name <span class="required">*</span><input name="name" maxlength="60" required></label><label>Floor code (e.g. F1) <span class="required">*</span><input name="code" maxlength="12" required></label><button class="button primary">Add floor</button></form>`
+        ? `<form class="form-row" data-form="add-rack" data-floor="${selectedFloor.id}"><label><span>Rack code (e.g. R1) <span class="required">*</span></span><input name="code" maxlength="12" required></label><button class="button primary">Add rack</button></form>`
+        : `<form class="form-row" data-form="add-floor" data-building="${building.id}"><label><span>Floor name <span class="required">*</span></span><input name="name" maxlength="60" required></label><label><span>Floor code (e.g. F1) <span class="required">*</span></span><input name="code" maxlength="12" required></label><button class="button primary">Add floor</button></form>`
         : ''}`;
   }
 
@@ -615,14 +650,14 @@
     return `<div class="page-heading"><h1>Stock history</h1></div>
       <form class="history-controls" id="history-form">
         <label class="field"><span>Floor</span><select id="history-floor" name="floor_id">${floors.map((floor) => `<option value="${floor.id}" ${String(floor.id) === String(state.historyFloorId) ? 'selected' : ''}>${escapeHtml(floor.building.code)} · ${escapeHtml(floor.code)} · ${escapeHtml(floor.name)}</option>`).join('')}</select></label>
-        <label class="field"><span>As of</span><input id="history-at" name="at" type="datetime-local" step="1" value="${escapeHtml(state.historyAt || localDateTime())}" required></label>
+        <label class="field"><span>As of <span class="required">*</span></span><input id="history-at" name="at" type="text" inputmode="numeric" placeholder="11 Dec 2026, 11:58" value="${escapeHtml(formatDateTime(state.historyAt || localDateTime()))}" required></label>
         <button class="button primary">Show</button>
         <div class="history-presets"><button type="button" class="text-button" data-action="history-preset" data-preset="now">Now</button>
           <button type="button" class="text-button" data-action="history-preset" data-preset="hour">1 h ago</button>
           <button type="button" class="text-button" data-action="history-preset" data-preset="today">Start of today</button>
           <button type="button" class="text-button" data-action="history-preset" data-preset="yesterday">Yesterday 18:00</button></div>
       </form>
-      ${state.historyLayout ? `<div class="history-note">Showing ${escapeHtml(state.historyLayout.floor?.building_code || '')} · ${escapeHtml(state.historyLayout.floor?.code || '')} as it was on ${new Date(toIsoInstant(state.historyAt)).toLocaleString('en-IN')} (${Intl.DateTimeFormat().resolvedOptions().timeZone}).</div>
+      ${state.historyLayout ? `<div class="history-note">Showing ${escapeHtml(state.historyLayout.floor?.building_code || '')} · ${escapeHtml(state.historyLayout.floor?.code || '')} as it was on ${escapeHtml(formatDateTime(toIsoInstant(state.historyAt)))} (${escapeHtml(Intl.DateTimeFormat().resolvedOptions().timeZone)}).</div>
         ${renderHistoryMap(state.historyLayout)}` : '<p class="empty-note">Choose a floor and date to view its stock history.</p>'}`;
   }
   function renderHistoryMap(history) {
@@ -652,6 +687,25 @@
   function localDateTime(now = new Date()) {
     return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}T${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}:${String(now.getSeconds()).padStart(2, '0')}`;
   }
+  function formatDateTime(value) {
+    const date = value instanceof Date ? value : new Date(value);
+    if (Number.isNaN(date.getTime())) return '';
+    return new Intl.DateTimeFormat('en-GB', {
+      day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false
+    }).format(date);
+  }
+  function parseDateTimeDisplay(value) {
+    const match = /^(\d{1,2}) ([A-Za-z]{3}) (\d{4}), (\d{2}):(\d{2})$/.exec(String(value).trim());
+    const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+    const month = match ? months.findIndex((name) => name.toLowerCase() === match[2].toLowerCase()) : -1;
+    if (!match || month < 0) throw new Error('Enter a date as “11 Dec 2026, 11:58”.');
+    const [, dayText, , yearText, hourText, minuteText] = match;
+    const date = new Date(Number(yearText), month, Number(dayText), Number(hourText), Number(minuteText));
+    if (date.getFullYear() !== Number(yearText) || date.getMonth() !== month ||
+      date.getDate() !== Number(dayText) || date.getHours() !== Number(hourText) ||
+      date.getMinutes() !== Number(minuteText)) throw new Error('Enter a valid date and time.');
+    return localDateTime(date);
+  }
   function toIsoInstant(localValue) {
     return new Date(localValue).toISOString();
   }
@@ -666,7 +720,7 @@
   async function loadHistory() {
     const floorId = state.historyFloorId;
     if (!floorId) return;
-    const selected = state.historyAt || document.getElementById('history-at')?.value || localDateTime();
+    const selected = state.historyAt || localDateTime();
     state.historyAt = selected;
     try {
       const localDayStart = `${selected.slice(0, 10)}T00:00:00`;
@@ -727,13 +781,13 @@
       <div class="dialog-heading"><div><p class="eyebrow">Account security</p><h2>Reset password</h2></div>
         <button class="icon-button" type="button" data-action="close-dialog" aria-label="Close dialog">×</button></div>
       <p class="dialog-copy">Set a temporary password for ${escapeHtml(state.passwordDialog.username)}. They will be asked to change it when they sign in.</p>
-      <label class="field"><span>Temporary password</span><input name="password" type="password" minlength="10" autocomplete="new-password" required></label>
+      <label class="field"><span>Temporary password <span class="required">*</span></span><input name="password" type="password" minlength="10" autocomplete="new-password" required></label>
       <div class="dialog-actions"><button class="button secondary" type="button" data-action="close-dialog">Cancel</button><button class="button primary">Reset password</button></div></form>`;
     else if (state.newUserOpen) content = `<form class="dialog-card" data-form="add-user">
       <div class="dialog-heading"><div><p class="eyebrow">Team access</p><h2>Add member</h2></div>
         <button class="icon-button" type="button" data-action="close-dialog" aria-label="Close dialog">×</button></div>
-      <label class="field"><span>Username</span><input name="username" minlength="3" maxlength="32" autocomplete="username" required></label>
-      <label class="field"><span>Temporary password</span><input name="password" type="password" minlength="10" autocomplete="new-password" required></label>
+      <label class="field"><span>Username <span class="required">*</span></span><input name="username" minlength="3" maxlength="32" autocomplete="username" required></label>
+      <label class="field"><span>Temporary password <span class="required">*</span></span><input name="password" type="password" minlength="10" autocomplete="new-password" required></label>
       <label class="field"><span>Role</span><select name="role"><option value="manager">Manager</option><option value="viewer">Viewer</option><option value="admin">Admin</option></select></label>
       <div class="dialog-actions"><button class="button secondary" type="button" data-action="close-dialog">Cancel</button><button class="button primary">Create account</button></div></form>`;
     else if (state.confirmAction) content = `<form class="dialog-card" data-form="confirm">
@@ -761,14 +815,14 @@
       <div class="dialog-heading"><div><p class="eyebrow">${isMove ? 'Relocate stock' : isEdit ? 'Update stock record' : 'New stock record'}</p><h2>${title}</h2></div>
         <button class="icon-button" type="button" data-action="close-dialog" aria-label="Close dialog">×</button></div>
       ${isMove ? emptySlots.length
-        ? `<label class="field"><span>Destination slot</span><select name="slot" required>${emptySlots.map((slot) => `<option value="${slot.level.id}:${slot.column.id}">${escapeHtml(formatLocationText(slot.floor, slot.rack, slot.level, slot.column))}</option>`).join('')}</select></label>`
+        ? `<label class="field"><span>Destination slot <span class="required">*</span></span><select name="slot" required>${emptySlots.map((slot) => `<option value="${slot.level.id}:${slot.column.id}">${escapeHtml(formatLocationText(slot.floor, slot.rack, slot.level, slot.column))}</option>`).join('')}</select></label>`
         : '<p class="empty-note">No empty slots are available to move this box.</p>' :
         `<p class="dialog-location">${escapeHtml(formatLocationText(floor, rack, level, column))}</p>`}
-      <label class="field"><span>Part name</span><input name="item_name" value="${escapeHtml(box?.item_name || dialog.pending?.item_name || '')}" maxlength="120" required></label>
+      <label class="field"><span>Part name <span class="required">*</span></span><input name="item_name" value="${escapeHtml(box?.item_name || dialog.pending?.item_name || '')}" maxlength="120" required></label>
       <div class="form-pair"><label class="field"><span>Size</span><input name="size" value="${escapeHtml(box?.size || dialog.pending?.size || '')}" maxlength="50"></label>
         <label class="field"><span>Colour</span><input name="color" value="${escapeHtml(box?.color || dialog.pending?.color || '')}" maxlength="50"></label></div>
-      <div class="form-pair"><label class="field"><span>Quantity</span><input name="quantity" type="number" min="0" step="1" value="${escapeHtml(box?.quantity ?? '')}" required></label>
-        <label class="field"><span>Box code${isEdit || isMove ? '' : ' (optional)'}</span><input name="box_code" value="${escapeHtml(box?.box_code || '')}" maxlength="32" ${isEdit || isMove ? 'required' : ''}></label></div>
+      <div class="form-pair"><label class="field"><span>Quantity <span class="required">*</span></span><input name="quantity" type="number" min="0" step="1" value="${escapeHtml(box?.quantity ?? '')}" required></label>
+        <label class="field"><span>Box code${isEdit || isMove ? ' <span class="required">*</span>' : ' (optional)'}</span><input name="box_code" value="${escapeHtml(box?.box_code || '')}" maxlength="32" ${isEdit || isMove ? 'required' : ''}></label></div>
       <div class="dialog-actions"><button class="button secondary" type="button" data-action="close-dialog">Cancel</button>
         <button class="button primary" ${isMove && !emptySlots.length ? 'disabled' : ''}>${title}</button></div></form>`;
   }
@@ -888,7 +942,7 @@
           color: rack.boxes.find((box) => box.level_id === state.selectedSlot.levelId && box.column_id === state.selectedSlot.columnId)?.color || ''
         } : null);
       } else if (action === 'detail-back') {
-        state.selectedRackId = null; state.selectedSlot = null; state.timeline = []; persistWorkspaceSelection(); renderShell();
+        state.selectedRackId = null; state.selectedSlot = null; state.selectedResult = null; state.timeline = []; persistWorkspaceSelection(); renderShell();
       } else if (action === 'detail-tab') {
         state.detailTab = button.dataset.tab;
         if (['history', 'timeline'].includes(state.detailTab) && state.selectedSlot) {
@@ -914,7 +968,7 @@
         state.selectedRackId = null; state.selectedSlot = null; state.timeline = []; persistWorkspaceSelection(); renderShell();
       } else if (action === 'rack-select') {
         if (!event.target.closest('[data-action="slot-select"]')) {
-          state.focusFloorId = Number(button.dataset.floor); state.selectedRackId = Number(button.dataset.rack); state.selectedSlot = null; state.timeline = []; persistWorkspaceSelection(); renderShell();
+          state.focusFloorId = Number(button.dataset.floor); state.selectedRackId = Number(button.dataset.rack); state.selectedSlot = null; state.detailTab = 'location'; state.timeline = []; persistWorkspaceSelection(); renderShell();
         }
       } else if (action === 'slot-select') {
         event.stopPropagation();
@@ -928,6 +982,7 @@
         renderShell();
       } else if (action === 'locate-box') {
         event.stopPropagation();
+        closeSuggestions();
         state.activeBoxId = Number(button.dataset.box);
         state.focusFloorId = Number(button.dataset.floor);
         state.selectedRackId = Number(button.dataset.rack);
@@ -1015,7 +1070,7 @@
     const values = Object.fromEntries(new FormData(form).entries());
     try {
       if (form.id === 'history-form') {
-        state.historyFloorId = Number(values.floor_id); state.historyAt = values.at;
+        state.historyFloorId = Number(values.floor_id); state.historyAt = parseDateTimeDisplay(values.at);
         await loadHistory();
         return;
       }
@@ -1081,6 +1136,7 @@
   });
   app.addEventListener('input', (event) => {
     if (event.target.id !== 'part-search') return;
+    if (state.query !== event.target.value) state.selectedResult = null;
     state.query = event.target.value;
     window.clearTimeout(state.searchTimer);
     if (state.query.trim().length < 2) {

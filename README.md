@@ -48,7 +48,7 @@ The current hash route and the session's last route retain the selected floor, o
 
 ## Locations and stock
 
-The location code is derived from the location hierarchy and one-based indexes, for example `B1 · F1 · R3-C2-B`. Levels are lettered A, B, C; columns are numbered from 1. Removing a level or column compacts subsequent indexes, and box audit timelines record label changes caused by compaction. Building, floor, and rack codes are normalized to uppercase. A box occupies a single level/column pair, and all box quantities are validated as non-negative whole numbers.
+The location code is derived from the location hierarchy and one-based indexes, for example `B1 · F1 · R3-C2-B`. Levels are lettered A, B, C; columns are numbered from 1. Removing a level or column compacts subsequent indexes, and box audit timelines record label changes caused by compaction. Building, floor, and rack codes are trimmed and normalized to uppercase while names retain their entered case. Startup migration records code changes as rename events; if normalization would create a duplicate, that row is left unchanged and a warning is logged. A box occupies a single level/column pair, and all box quantities are validated as non-negative whole numbers.
 
 The layout API is rooted at `/api/layout`, stock records at `/api/boxes`, fuzzy lookup at `/api/search?q=...`, and event history at `/api/history`. JSON routes return explanatory errors, use 409 for conflicting deletions/occupied slots, and include potential duplicate-location warnings when a box is created or edited.
 
@@ -60,7 +60,7 @@ History is only complete from the moment event recording begins. Direct database
 
 ## Search
 
-Search normalizes case and diacritics, tokenizes the query and part fields, and scores tokens with an in-house Damerau-Levenshtein distance implementation. Prefix matches are also allowed. A token of 4–5 characters can have one edit; a token of 6 or more can have two; shorter tokens require exact or prefix matches. Results group boxes by item name, size, and color, summing quantity and listing matching locations.
+Search normalizes case and diacritics, tokenizes the query and part fields, and scores tokens with an in-house Damerau-Levenshtein distance implementation. Prefix matches are also allowed. A token of 4–5 characters can have one edit; a token of 6 or more can have two; shorter tokens require exact or prefix matches. Results group boxes by item name, size, and color, summing quantity and listing matching locations. With an empty search box, Find lists all parts matching the selected filters; filters default to All.
 
 ## Design and implementation decisions
 
@@ -70,6 +70,7 @@ Search normalizes case and diacritics, tokenizes the query and part fields, and 
 - The responsive interface uses system fonts and no external assets or frontend dependencies. Light mode is the default, with a manual theme toggle and system dark mode when no preference is saved.
 - Box editing, moving, confirmation, account creation, and keyboard-shortcut help use in-page dialogs. Box labels have a print-only layout.
 - The Find screen jumps directly to a box when its exact box code is entered or scanned; `/`, `N`, and `?` open search, add-box, and shortcut actions.
+- Dates use the local display format `11 Dec 2026, 11:58`; only the History banner includes the user's time-zone name.
 - IDs remain stable across layout edits and historical replay, while human-facing location codes are computed from the current or replayed hierarchy.
 
 ## Limitations

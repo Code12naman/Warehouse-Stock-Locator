@@ -18,7 +18,8 @@ function createLayoutRouter(db, auth, role) {
             'boxes', (SELECT json_group_array(json_object(
               'id', bx.id, 'box_code', bx.box_code, 'level_id', bx.slot_level_id,
               'column_id', bx.slot_column_id, 'item_name', bx.item_name, 'size', bx.size,
-              'color', bx.color, 'quantity', bx.quantity, 'updated_at', bx.updated_at
+              'color', bx.color, 'quantity', bx.quantity, 'updated_at', bx.updated_at,
+              'updated_by', (SELECT u.username FROM users u WHERE u.id = bx.updated_by)
             )) FROM boxes bx JOIN levels bl ON bl.id = bx.slot_level_id
               WHERE bl.rack_id = r.id)
           )) FROM racks r WHERE r.floor_id = f.id)

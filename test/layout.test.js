@@ -1,5 +1,9 @@
 const { afterEach, beforeEach, test } = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const crypto = require('node:crypto');
 const request = require('supertest');
 const { createDatabase } = require('../src/db');
 const { createApp } = require('../src/server');
@@ -158,6 +162,8 @@ test('box writes return duplicate-location warnings and canonical location codes
   assert.equal(first.body.box.box_code, 'BX-0001');
   assert.equal(second.body.warnings.length, 1);
   assert.equal(second.body.warnings[0].location_code, 'B1 · F1 · R1-C1-A');
+  const layout = await admin.get('/api/layout');
+  assert.equal(layout.body.buildings[0].floors[0].racks[0].boxes[0].updated_by, 'warehouse.admin');
 });
 
 test('column removal compacts later column indexes', async () => {
@@ -206,6 +212,54 @@ test('building, floor, and rack codes are validated, trimmed, and uppercased', a
 
   const invalidFloor = await admin.patch(`/api/layout/floors/${floor.body.id}`).send({ name: 7 });
   assert.equal(invalidFloor.status, 400);
+});
+
+test('startup migration uppercases legacy codes, records renames, and skips duplicates', () => {
+  const filename = path.join(os.tmpdir(), `stock-locator-codes-${process.pid}-${crypto.randomBytes(6).toString('hex')}.sqlite`);
+  const warnings = [];
+  const originalWarn = console.warn;
+  let migrationDb = createDatabase(filename);
+  try {
+    const insertBuilding = migrationDb.prepare('INSERT INTO buildings (name, code) VALUES (?, ?)');
+    const legacyBuildingId = Number(insertBuilding.run('Keep Case', 'b1').lastInsertRowid);
+    insertBuilding.run('Canonical', 'B1');
+    const cleanBuildingId = Number(insertBuilding.run('Upper Warehouse', ' b2 ').lastInsertRowid);
+
+    const insertFloor = migrationDb.prepare('INSERT INTO floors (building_id, name, code) VALUES (?, ?, ?)');
+    const legacyFloorId = Number(insertFloor.run(legacyBuildingId, 'Keep Floor Case', 'f1').lastInsertRowid);
+    insertFloor.run(legacyBuildingId, 'Canonical Floor', 'F1');
+    const cleanFloorId = Number(insertFloor.run(legacyBuildingId, 'Upper Floor', ' f2 ').lastInsertRowid);
+
+    const insertRack = migrationDb.prepare('INSERT INTO racks (floor_id, code, position) VALUES (?, ?, ?)');
+    const legacyRackId = Number(insertRack.run(cleanFloorId, 'r1', 1).lastInsertRowid);
+    insertRack.run(cleanFloorId, 'R1', 2);
+    const cleanRackId = Number(insertRack.run(cleanFloorId, ' r2 ', 3).lastInsertRowid);
+    migrationDb.close();
+    migrationDb = null;
+
+    console.warn = (...args) => warnings.push(args.join(' '));
+    migrationDb = createDatabase(filename);
+
+    assert.equal(migrationDb.prepare('SELECT code FROM buildings WHERE id = ?').get(legacyBuildingId).code, 'b1');
+    assert.equal(migrationDb.prepare('SELECT code FROM buildings WHERE id = ?').get(cleanBuildingId).code, 'B2');
+    assert.equal(migrationDb.prepare('SELECT name FROM buildings WHERE id = ?').get(cleanBuildingId).name, 'Upper Warehouse');
+    assert.equal(migrationDb.prepare('SELECT code FROM floors WHERE id = ?').get(legacyFloorId).code, 'f1');
+    assert.equal(migrationDb.prepare('SELECT code FROM floors WHERE id = ?').get(cleanFloorId).code, 'F2');
+    assert.equal(migrationDb.prepare('SELECT code FROM racks WHERE id = ?').get(legacyRackId).code, 'r1');
+    assert.equal(migrationDb.prepare('SELECT code FROM racks WHERE id = ?').get(cleanRackId).code, 'R2');
+    assert.equal(warnings.length, 3);
+
+    const renames = migrationDb.prepare("SELECT entity, entity_id, before_json, after_json FROM events WHERE action = 'rename' ORDER BY id").all();
+    assert.deepEqual(renames.map((event) => [event.entity, event.entity_id]), [
+      ['building', String(cleanBuildingId)], ['floor', String(cleanFloorId)], ['rack', String(cleanRackId)]
+    ]);
+    assert.equal(JSON.parse(renames[0].before_json).name, 'Upper Warehouse');
+    assert.equal(JSON.parse(renames[0].after_json).code, 'B2');
+  } finally {
+    console.warn = originalWarn;
+    if (migrationDb) migrationDb.close();
+    for (const suffix of ['', '-wal', '-shm']) fs.rmSync(`${filename}${suffix}`, { force: true });
+  }
 });
 
 test('level and column deletion compact indexes and audit box label relocations', async () => {

@@ -1,4 +1,5 @@
 const Database = require('better-sqlite3');
+const { writeEvent } = require('./audit');
 
 const schema = `
 PRAGMA foreign_keys = ON;
@@ -99,6 +100,7 @@ function createDatabase(filename = process.env.DB_PATH || 'stock-locator.sqlite'
   db.pragma('journal_mode = WAL');
   db.exec(schema);
   migrateEventSlots(db);
+  migrateLayoutCodes(db);
   db.exec(`
     CREATE TRIGGER IF NOT EXISTS events_no_delete
     BEFORE DELETE ON events BEGIN
@@ -106,6 +108,36 @@ function createDatabase(filename = process.env.DB_PATH || 'stock-locator.sqlite'
     END;
   `);
   return db;
+}
+
+function migrateLayoutCodes(db) {
+  const migrate = db.transaction(() => {
+    const entities = [
+      { table: 'buildings', entity: 'building' },
+      { table: 'floors', entity: 'floor' },
+      { table: 'racks', entity: 'rack' }
+    ];
+    const at = new Date().toISOString();
+    for (const { table, entity } of entities) {
+      const rows = db.prepare(`SELECT * FROM ${table} ORDER BY id`).all();
+      const conflict = db.prepare(`SELECT 1 FROM ${table} WHERE code = ? AND id != ? LIMIT 1`);
+      const update = db.prepare(`UPDATE ${table} SET code = ? WHERE id = ?`);
+      for (const before of rows) {
+        const code = String(before.code).trim().toUpperCase();
+        if (code === before.code) continue;
+        if (conflict.get(code, before.id)) {
+          console.warn(`Skipping ${entity} ${before.id}: normalizing code "${before.code}" would create a duplicate.`);
+          continue;
+        }
+        update.run(code, before.id);
+        writeEvent(db, {
+          at, action: 'rename', entity, entityId: before.id,
+          before, after: { ...before, code }
+        });
+      }
+    }
+  });
+  migrate();
 }
 
 function migrateEventSlots(db) {
@@ -154,4 +186,4 @@ function parseSnapshot(value) {
   return value == null ? null : JSON.parse(value);
 }
 
-module.exports = { createDatabase, migrateEventSlots };
+module.exports = { createDatabase, migrateEventSlots, migrateLayoutCodes };
