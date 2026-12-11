@@ -81,29 +81,77 @@ CREATE TABLE IF NOT EXISTS events (
   entity_id TEXT NOT NULL,
   location_code TEXT,
   before_json TEXT,
-  after_json TEXT
+  after_json TEXT,
+  slot_level_id INTEGER,
+  slot_column_id INTEGER,
+  prev_slot_level_id INTEGER,
+  prev_slot_column_id INTEGER
 );
 
 CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
 CREATE INDEX IF NOT EXISTS idx_events_at ON events(at);
 CREATE INDEX IF NOT EXISTS idx_events_location ON events(location_code);
 CREATE INDEX IF NOT EXISTS idx_boxes_item ON boxes(item_name, size, color);
-
-CREATE TRIGGER IF NOT EXISTS events_no_update
-BEFORE UPDATE ON events BEGIN
-  SELECT RAISE(ABORT, 'events are append-only');
-END;
-CREATE TRIGGER IF NOT EXISTS events_no_delete
-BEFORE DELETE ON events BEGIN
-  SELECT RAISE(ABORT, 'events are append-only');
-END;
 `;
 
 function createDatabase(filename = process.env.DB_PATH || 'stock-locator.sqlite') {
   const db = new Database(filename);
   db.pragma('journal_mode = WAL');
   db.exec(schema);
+  migrateEventSlots(db);
+  db.exec(`
+    CREATE TRIGGER IF NOT EXISTS events_no_delete
+    BEFORE DELETE ON events BEGIN
+      SELECT RAISE(ABORT, 'events are append-only');
+    END;
+  `);
   return db;
 }
 
-module.exports = { createDatabase };
+function migrateEventSlots(db) {
+  const migrate = db.transaction(() => {
+    db.exec('DROP TRIGGER IF EXISTS events_no_update');
+    const columns = new Set(db.prepare('PRAGMA table_info(events)').all().map((column) => column.name));
+    for (const column of ['slot_level_id', 'slot_column_id', 'prev_slot_level_id', 'prev_slot_column_id']) {
+      if (!columns.has(column)) db.exec(`ALTER TABLE events ADD COLUMN ${column} INTEGER`);
+    }
+    const events = db.prepare(`
+      SELECT id, before_json, after_json FROM events
+      WHERE entity = 'box'
+        AND (slot_level_id IS NULL OR slot_column_id IS NULL
+          OR prev_slot_level_id IS NULL OR prev_slot_column_id IS NULL)
+    `).all();
+    const update = db.prepare(`
+      UPDATE events SET slot_level_id = ?, slot_column_id = ?,
+        prev_slot_level_id = ?, prev_slot_column_id = ? WHERE id = ?
+    `);
+    for (const event of events) {
+      const before = parseSnapshot(event.before_json);
+      const after = parseSnapshot(event.after_json);
+      update.run(
+        after?.slot_level_id ?? null,
+        after?.slot_column_id ?? null,
+        before?.slot_level_id ?? null,
+        before?.slot_column_id ?? null,
+        event.id
+      );
+    }
+    db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_events_slot ON events(slot_level_id, slot_column_id, at DESC, id DESC);
+      CREATE INDEX IF NOT EXISTS idx_events_prev_slot ON events(prev_slot_level_id, prev_slot_column_id, at DESC, id DESC);
+    `);
+    db.exec(`
+      CREATE TRIGGER events_no_update
+      BEFORE UPDATE ON events BEGIN
+        SELECT RAISE(ABORT, 'events are append-only');
+      END;
+    `);
+  });
+  migrate();
+}
+
+function parseSnapshot(value) {
+  return value == null ? null : JSON.parse(value);
+}
+
+module.exports = { createDatabase, migrateEventSlots };

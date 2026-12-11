@@ -1,5 +1,6 @@
 const express = require('express');
 const { writeEvent } = require('../audit');
+const { formatLocation, locationForSlot } = require('../location');
 
 function createLayoutRouter(db, auth, role) {
   const router = express.Router();
@@ -29,7 +30,7 @@ function createLayoutRouter(db, auth, role) {
 
   router.post('/buildings', ...manage, (req, res) => {
     const values = named(req.body);
-    if (!values.name || !values.code) return res.status(400).json({ error: 'Building name and code are required.' });
+    if (!validNamed(values) || !values.name || !values.code) return res.status(400).json({ error: 'Building name and code must be valid.' });
     const create = db.transaction(() => {
       const result = db.prepare('INSERT INTO buildings (name, code) VALUES (?, ?)').run(values.name, values.code);
       const building = { id: Number(result.lastInsertRowid), ...values };
@@ -54,7 +55,7 @@ function createLayoutRouter(db, auth, role) {
 
   router.post('/buildings/:buildingId/floors', ...manage, (req, res) => {
     const values = named(req.body);
-    if (!values.name || !values.code) return res.status(400).json({ error: 'Floor name and code are required.' });
+    if (!validNamed(values) || !values.name || !values.code) return res.status(400).json({ error: 'Floor name and code must be valid.' });
     if (!db.prepare('SELECT 1 FROM buildings WHERE id = ?').get(req.params.buildingId)) return res.status(404).json({ error: 'Building not found.' });
     const create = db.transaction(() => {
       const result = db.prepare('INSERT INTO floors (building_id, name, code) VALUES (?, ?, ?)')
@@ -79,15 +80,16 @@ function createLayoutRouter(db, auth, role) {
 
   router.post('/floors/:floorId/racks', ...manage, (req, res) => {
     const { code, position } = req.body || {};
-    if (!validCode(code)) return res.status(400).json({ error: 'Rack code is required.' });
+    const normalizedCode = normalizeCode(code);
+    if (!validCode(normalizedCode)) return res.status(400).json({ error: 'Rack code is invalid.' });
     if (!db.prepare('SELECT 1 FROM floors WHERE id = ?').get(req.params.floorId)) return res.status(404).json({ error: 'Floor not found.' });
     const rackPosition = Number.isInteger(position) && position > 0
       ? position
       : (db.prepare('SELECT COALESCE(MAX(position), 0) + 1 AS next FROM racks WHERE floor_id = ?').get(req.params.floorId).next);
     const create = db.transaction(() => {
       const result = db.prepare('INSERT INTO racks (floor_id, code, position) VALUES (?, ?, ?)')
-        .run(req.params.floorId, code, rackPosition);
-      const rack = { id: Number(result.lastInsertRowid), floor_id: Number(req.params.floorId), code, position: rackPosition };
+        .run(req.params.floorId, normalizedCode, rackPosition);
+      const rack = { id: Number(result.lastInsertRowid), floor_id: Number(req.params.floorId), code: normalizedCode, position: rackPosition };
       writeEvent(db, { userId: req.user.user_id, action: 'create', entity: 'rack', entityId: rack.id, after: rack });
       return rack;
     });
@@ -98,11 +100,12 @@ function createLayoutRouter(db, auth, role) {
     const rack = db.prepare('SELECT * FROM racks WHERE id = ?').get(req.params.id);
     if (!rack) return res.status(404).json({ error: 'Rack not found.' });
     const code = req.body && req.body.code;
-    if (!validCode(code)) return res.status(400).json({ error: 'Rack code is required.' });
+    const normalizedCode = normalizeCode(code);
+    if (!validCode(normalizedCode)) return res.status(400).json({ error: 'Rack code is invalid.' });
     const update = db.transaction(() => {
-      db.prepare('UPDATE racks SET code = ? WHERE id = ?').run(code, rack.id);
-      writeEvent(db, { userId: req.user.user_id, action: 'rename', entity: 'rack', entityId: rack.id, before: rack, after: { ...rack, code } });
-      return { ...rack, code };
+      db.prepare('UPDATE racks SET code = ? WHERE id = ?').run(normalizedCode, rack.id);
+      writeEvent(db, { userId: req.user.user_id, action: 'rename', entity: 'rack', entityId: rack.id, before: rack, after: { ...rack, code: normalizedCode } });
+      return { ...rack, code: normalizedCode };
     });
     return runWrite(res, update);
   });
@@ -125,7 +128,7 @@ function createLayoutRouter(db, auth, role) {
     if (db.prepare('SELECT 1 FROM boxes WHERE slot_level_id = ? LIMIT 1').get(level.id)) {
       return conflict(res, 'Cannot delete a level while it contains a box.');
     }
-    return deleteSimpleEntity(db, req, res, 'levels', level, 'level');
+    return deleteAndCompact(db, req, res, 'levels', level, 'level');
   });
 
   router.delete('/columns/:id', ...manage, (req, res) => {
@@ -134,18 +137,7 @@ function createLayoutRouter(db, auth, role) {
     if (db.prepare('SELECT 1 FROM boxes WHERE slot_column_id = ? LIMIT 1').get(column.id)) {
       return conflict(res, 'Cannot delete a column while it contains a box.');
     }
-    const remove = db.transaction(() => {
-      db.prepare('DELETE FROM columns WHERE id = ?').run(column.id);
-      writeEvent(db, { userId: req.user.user_id, action: 'delete', entity: 'column', entityId: column.id, before: column });
-      const following = db.prepare('SELECT * FROM columns WHERE rack_id = ? AND idx > ? ORDER BY idx').all(column.rack_id, column.idx);
-      for (const current of following) {
-        const after = { ...current, idx: current.idx - 1 };
-        db.prepare('UPDATE columns SET idx = ? WHERE id = ?').run(after.idx, current.id);
-        writeEvent(db, { userId: req.user.user_id, action: 'renumber', entity: 'column', entityId: current.id, before: current, after });
-      }
-      return { ok: true };
-    });
-    return runWrite(res, remove);
+    return deleteAndCompact(db, req, res, 'columns', column, 'column');
   });
 
   return router;
@@ -168,13 +160,9 @@ function addIndex(db, req, res, table, entity) {
 function updateNamed(db, req, res, table, entity) {
   const before = db.prepare(`SELECT * FROM ${table} WHERE id = ?`).get(req.params.id);
   if (!before) return res.status(404).json({ error: `${capitalize(entity)} not found.` });
-  const values = {};
-  for (const key of ['name', 'code']) {
-    if (Object.prototype.hasOwnProperty.call(req.body || {}, key)) values[key] = String(req.body[key]).trim();
-  }
-  if (!Object.keys(values).length || Object.values(values).some((value) => !value)) {
-    return res.status(400).json({ error: 'Provide a non-empty name or code.' });
-  }
+  const body = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {};
+  const values = named(body, true);
+  if (!Object.keys(values).length || !validNamed(values)) return res.status(400).json({ error: 'Provide a valid name or code.' });
   const update = db.transaction(() => {
     const assignments = Object.keys(values).map((key) => `${key} = ?`).join(', ');
     db.prepare(`UPDATE ${table} SET ${assignments} WHERE id = ?`).run(...Object.values(values), before.id);
@@ -185,10 +173,34 @@ function updateNamed(db, req, res, table, entity) {
   return runWrite(res, update);
 }
 
-function deleteSimpleEntity(db, req, res, table, before, entity) {
+function deleteAndCompact(db, req, res, table, target, entity) {
   const remove = db.transaction(() => {
-    db.prepare(`DELETE FROM ${table} WHERE id = ?`).run(before.id);
-    writeEvent(db, { userId: req.user.user_id, action: 'delete', entity, entityId: before.id, before });
+    const at = new Date().toISOString();
+    db.prepare(`DELETE FROM ${table} WHERE id = ?`).run(target.id);
+    writeEvent(db, { userId: req.user.user_id, action: 'delete', entity, entityId: target.id, before: target, at });
+    const following = db.prepare(`SELECT * FROM ${table} WHERE rack_id = ? AND idx > ? ORDER BY idx`)
+      .all(target.rack_id, target.idx);
+    for (const current of following) {
+      const boxColumn = entity === 'level' ? 'slot_level_id' : 'slot_column_id';
+      const boxes = db.prepare(`SELECT * FROM boxes WHERE ${boxColumn} = ?`).all(current.id);
+      const beforeCodes = new Map(boxes.map((box) => [
+        box.id,
+        formatLocation(locationForSlot(db, box.slot_level_id, box.slot_column_id))
+      ]));
+      const after = { ...current, idx: current.idx - 1 };
+      db.prepare(`UPDATE ${table} SET idx = ? WHERE id = ?`).run(after.idx, current.id);
+      writeEvent(db, { userId: req.user.user_id, action: 'renumber', entity, entityId: current.id, before: current, after, at });
+      for (const box of boxes) {
+        const afterCode = formatLocation(locationForSlot(db, box.slot_level_id, box.slot_column_id));
+        writeEvent(db, {
+          userId: req.user.user_id, action: 'relocate_label', entity: 'box', entityId: box.id,
+          locationCode: afterCode,
+          before: { ...box, location_code: beforeCodes.get(box.id) },
+          after: { ...box, location_code: afterCode },
+          at
+        });
+      }
+    }
     return { ok: true };
   });
   return runWrite(res, remove);
@@ -254,13 +266,27 @@ function runWrite(res, operation, status = 200) {
   }
 }
 
-function named(body) {
-  return {
-    name: typeof body?.name === 'string' ? body.name.trim() : '',
-    code: typeof body?.code === 'string' ? body.code.trim().toUpperCase() : ''
-  };
+function named(body, partial = false) {
+  const source = body && typeof body === 'object' && !Array.isArray(body) ? body : {};
+  const values = {};
+  for (const key of ['name', 'code']) {
+    if (partial && !Object.prototype.hasOwnProperty.call(source, key)) continue;
+    values[key] = typeof source[key] === 'string'
+      ? key === 'code' ? normalizeCode(source[key]) : source[key].trim()
+      : null;
+  }
+  return values;
 }
-function validCode(value) { return typeof value === 'string' && /^[A-Z0-9-]{1,12}$/i.test(value.trim()); }
+function normalizeCode(value) { return typeof value === 'string' ? value.trim().toUpperCase() : ''; }
+function validCode(value) { return typeof value === 'string' && /^[A-Z0-9-]{1,12}$/.test(value); }
+function validNamed(values) {
+  return Object.entries(values).every(([key, value]) => {
+    if (typeof value !== 'string') return false;
+    return key === 'name'
+      ? value.length >= 1 && value.length <= 60
+      : validCode(value);
+  });
+}
 function conflict(res, message) { return res.status(409).json({ error: message }); }
 function capitalize(value) { return value[0].toUpperCase() + value.slice(1); }
 

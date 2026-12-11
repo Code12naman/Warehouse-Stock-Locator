@@ -1,5 +1,6 @@
 const { afterEach, beforeEach, test } = require('node:test');
 const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
 const request = require('supertest');
 const { createDatabase } = require('../src/db');
 const { createApp } = require('../src/server');
@@ -83,14 +84,18 @@ test('five invalid attempts lock for exactly 60 seconds and reject the right pas
     response = await request(app).post('/api/auth/login')
       .send({ username: 'warehouse.admin', password: 'incorrect-password' });
   }
-  assert.equal(response.status, 423);
-  assert.match(response.body.error, /60 seconds/);
+  assert.equal(response.status, 401);
+  assert.equal(response.body.error, 'Incorrect username or password.');
   const lockedUntil = db.prepare('SELECT locked_until FROM users WHERE username = ?').get('warehouse.admin').locked_until;
   assert.equal(Date.parse(lockedUntil), now + 60_000);
 
   const locked = await request(app).post('/api/auth/login')
     .send({ username: 'warehouse.admin', password: 'secure-passphrase' });
-  assert.equal(locked.status, 423);
+  assert.equal(locked.status, 401);
+  const unknown = await request(app).post('/api/auth/login')
+    .send({ username: 'no.such.user', password: 'secure-passphrase' });
+  assert.equal(unknown.status, locked.status);
+  assert.deepEqual(unknown.body, locked.body);
 
   now += 60_001;
   const unlocked = await request(app).post('/api/auth/login')
@@ -106,8 +111,43 @@ test('concurrent invalid login attempts cannot bypass the lockout threshold', as
       .send({ username: 'warehouse.admin', password: 'incorrect-password' })
   ));
 
-  assert.ok(responses.some((response) => response.status === 423));
+  assert.ok(responses.every((response) => response.status === 401));
   assert.ok(db.prepare('SELECT locked_until FROM users WHERE username = ?').get('warehouse.admin').locked_until);
+});
+
+test('parallel guesses cannot let a correct password bypass the reserved-attempt lockout', async (t) => {
+  await setupAdmin();
+  await agent.post('/api/auth/logout');
+  let verifiedAttempts = 0;
+  const timingSafeEqual = crypto.timingSafeEqual;
+  t.mock.method(crypto, 'timingSafeEqual', (...args) => {
+    verifiedAttempts += 1;
+    return timingSafeEqual(...args);
+  });
+  const responses = await Promise.all([
+    ...Array.from({ length: 30 }, () => request(app).post('/api/auth/login')
+      .send({ username: 'warehouse.admin', password: 'incorrect-password' })),
+    request(app).post('/api/auth/login')
+      .send({ username: 'warehouse.admin', password: 'secure-passphrase' })
+  ]);
+  assert.ok(responses.some((response) => response.status === 429));
+  assert.equal(responses.some((response) => response.status === 200), false);
+  assert.ok(verifiedAttempts <= 5, `expected at most five password verifications, got ${verifiedAttempts}`);
+  const user = db.prepare('SELECT failed_count, locked_until FROM users WHERE username = ?').get('warehouse.admin');
+  assert.equal(user.failed_count, 5);
+  assert.ok(Date.parse(user.locked_until) > Date.now());
+});
+
+test('login and setup are rate limited per IP', async () => {
+  const responses = await Promise.all(Array.from({ length: 21 }, () =>
+    request(app).post('/api/auth/login').send({ username: 'unknown.user', password: 'wrong-password' })
+  ));
+  assert.equal(responses.filter((response) => response.status === 429).length, 1);
+  const limited = responses.find((response) => response.status === 429);
+  assert.equal(limited.body.error, 'Too many attempts. Try again shortly.');
+  const setup = await request(app).post('/api/auth/setup')
+    .send({ username: 'warehouse.admin', password: 'secure-passphrase' });
+  assert.equal(setup.status, 429);
 });
 
 test('sessions expire exactly after 15 minutes idle using a mocked clock', async (t) => {
@@ -168,6 +208,48 @@ test('a forced password change blocks every API except the password change endpo
   ]);
   assert.ok(blocked.every((response) => response.status === 403));
   assert.equal(created.status, 201);
+});
+
+test('wrong current passwords count toward lockout and password changes revoke other sessions', async () => {
+  await setupAdmin();
+  const wrong = await agent.post('/api/auth/change-password').send({
+    currentPassword: 'incorrect-password', newPassword: 'a-new-secure-password'
+  });
+  assert.equal(wrong.status, 401);
+  assert.equal(db.prepare('SELECT failed_count FROM users WHERE username = ?').get('warehouse.admin').failed_count, 1);
+
+  const otherSession = request.agent(app);
+  await otherSession.post('/api/auth/login').send({
+    username: 'warehouse.admin', password: 'secure-passphrase'
+  });
+  const before = db.prepare('SELECT token FROM sessions ORDER BY rowid').all().map((session) => session.token);
+  assert.equal(before.length, 2);
+
+  const changed = await agent.post('/api/auth/change-password').send({
+    currentPassword: 'secure-passphrase', newPassword: 'a-new-secure-password'
+  });
+  assert.equal(changed.status, 200);
+  const sessions = db.prepare('SELECT token FROM sessions').all().map((session) => session.token);
+  assert.deepEqual(sessions, [before[0]]);
+  assert.equal((await agent.get('/api/auth/me')).status, 200);
+  assert.equal((await otherSession.get('/api/auth/me')).status, 401);
+});
+
+test('the last administrator cannot be demoted, and another admin can be', async () => {
+  await setupAdmin();
+  const soleAdmin = await agent.patch('/api/auth/crew/1/role').send({ role: 'manager' });
+  assert.equal(soleAdmin.status, 409);
+  assert.equal(soleAdmin.body.error, 'At least one administrator is required.');
+  assert.equal(db.prepare('SELECT role FROM users WHERE id = 1').get().role, 'admin');
+
+  const invalidId = await agent.patch('/api/auth/crew/0/role').send({ role: 'manager' });
+  assert.equal(invalidId.status, 400);
+  const created = await agent.post('/api/auth/crew').send({
+    username: 'second.admin', password: 'temporary-password', role: 'admin'
+  });
+  const demoted = await agent.patch(`/api/auth/crew/${created.body.user.id}/role`).send({ role: 'manager' });
+  assert.equal(demoted.status, 200);
+  assert.equal(db.prepare('SELECT role FROM users WHERE id = ?').get(created.body.user.id).role, 'manager');
 });
 
 test('API bodies and server logs do not disclose credentials, hashes, salts, or session tokens', async (t) => {

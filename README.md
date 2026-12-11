@@ -42,19 +42,19 @@ Tests use Node's built-in `node:test` runner, in-memory SQLite databases, and Su
 | Manager | Search, history, stock changes, and warehouse layout management |
 | Viewer | Search and history only |
 
-Authorization is enforced by server middleware on API routes; hiding navigation items is only a usability measure. The only public API paths are login and the first-run setup endpoint. New and reset accounts must change their password before any other API use. Five incorrect passwords cause a 60-second lockout. Sessions use an httpOnly, SameSite=Strict cookie and expire after 15 minutes without authenticated activity; authenticated requests refresh the cookie and session timestamp.
+Authorization is enforced by server middleware on API routes; hiding navigation items is only a usability measure. The only public API paths are login and the first-run setup endpoint. New and reset accounts must change their password before any other API use. Five reserved password attempts cause a 60-second lockout, including concurrent attempts. Login and setup are limited to 20 requests per minute per IP; exceeding the limit returns 429. Incorrect and locked-account logins share the same 401 response to avoid username enumeration. At least one administrator must remain; the last admin cannot be demoted. Sessions use an httpOnly, SameSite=Strict cookie and expire after 15 minutes without authenticated activity; authenticated requests refresh the cookie and session timestamp.
 
 The current hash route and the session's last route retain the selected floor, open rack, and selected slot so a browser refresh returns to the same working location.
 
 ## Locations and stock
 
-The location code is derived from the location hierarchy and one-based indexes, for example `B1 · F1 · R3-C2-B`. Levels are lettered A, B, C; columns are numbered from 1. Removing a column compacts subsequent column indexes. A box occupies a single level/column pair, and all box quantities are validated as non-negative whole numbers.
+The location code is derived from the location hierarchy and one-based indexes, for example `B1 · F1 · R3-C2-B`. Levels are lettered A, B, C; columns are numbered from 1. Removing a level or column compacts subsequent indexes, and box audit timelines record label changes caused by compaction. Building, floor, and rack codes are normalized to uppercase. A box occupies a single level/column pair, and all box quantities are validated as non-negative whole numbers.
 
 The layout API is rooted at `/api/layout`, stock records at `/api/boxes`, fuzzy lookup at `/api/search?q=...`, and event history at `/api/history`. JSON routes return explanatory errors, use 409 for conflicting deletions/occupied slots, and include potential duplicate-location warnings when a box is created or edited.
 
 ## Audit and historical views
 
-Warehouse and account changes append an event in the same SQLite transaction as the write. Triggers reject event updates and deletions. The history view rebuilds the layout and stock by replaying events through the selected timestamp, including locations removed later. Slot timelines are newest-first and include the actor and before/after snapshots.
+Warehouse and account changes append an event in the same SQLite transaction as the write. Triggers reject event updates and deletions. The history view rebuilds the layout and stock by replaying events through the selected timestamp, including locations removed later. Slot timelines are newest-first and include the actor and before/after snapshots. History timestamps containing a time must include an explicit timezone (for example `Z` or `+05:30`); the UI sends ISO instants and the user's local-day start for changed-slot markers.
 
 History is only complete from the moment event recording begins. Direct database modifications bypass the application audit trail and therefore cannot be reconstructed. The UI's floor picker lists floors that currently exist; a floor deleted after a historical date can still be queried through its retained floor ID in the history API.
 
@@ -66,8 +66,10 @@ Search normalizes case and diacritics, tokenizes the query and part fields, and 
 
 - One Express process serves static files and JSON APIs; no frontend framework or client router dependency is used.
 - Passwords use Node's built-in `crypto.scrypt` with a fresh random 16-byte salt.
-- Rack diagrams are generated as SVG shelving with uprights, beams, filled boxes, and dashed empty slots. The rack area alone scrolls horizontally on narrow screens.
-- CSS variables provide a warm light palette and a system-responsive dark palette. Borders replace card shadows; motion is limited to short state transitions.
+- Rack shelving is rendered as an accessible table with selectable stock cells and direct level/column controls. Tables scroll within their own containers on narrow screens.
+- The responsive interface uses system fonts and no external assets or frontend dependencies. Light mode is the default, with a manual theme toggle and system dark mode when no preference is saved.
+- Box editing, moving, confirmation, account creation, and keyboard-shortcut help use in-page dialogs. Box labels have a print-only layout.
+- The Find screen jumps directly to a box when its exact box code is entered or scanned; `/`, `N`, and `?` open search, add-box, and shortcut actions.
 - IDs remain stable across layout edits and historical replay, while human-facing location codes are computed from the current or replayed hierarchy.
 
 ## Limitations

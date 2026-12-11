@@ -183,6 +183,123 @@ test('column removal updates current location codes for boxes to its right', asy
   assert.equal(boxes.body.boxes[0].location_code, 'B1 · F1 · R1-C2-A');
 });
 
+test('building, floor, and rack codes are validated, trimmed, and uppercased', async () => {
+  const { building } = await createRack();
+  const invalid = await admin.patch(`/api/layout/buildings/${building.id}`)
+    .send({ code: 'lowercase <b>x</b>' });
+  assert.equal(invalid.status, 400);
+  const nonString = await admin.patch(`/api/layout/buildings/${building.id}`)
+    .send({ name: { value: 'Not a string' } });
+  assert.equal(nonString.status, 400);
+
+  const updated = await admin.patch(`/api/layout/buildings/${building.id}`).send({ code: 'b3' });
+  assert.equal(updated.status, 200);
+  assert.equal(updated.body.code, 'B3');
+
+  const floor = await admin.post(`/api/layout/buildings/${building.id}/floors`)
+    .send({ name: 'Upper', code: 'F2' });
+  const rack = await admin.post(`/api/layout/floors/${floor.body.id}/racks`).send({ code: '  r1 ' });
+  assert.equal(rack.status, 201);
+  assert.equal(rack.body.code, 'R1');
+  const duplicate = await admin.post(`/api/layout/floors/${floor.body.id}/racks`).send({ code: 'r1' });
+  assert.equal(duplicate.status, 409);
+
+  const invalidFloor = await admin.patch(`/api/layout/floors/${floor.body.id}`).send({ name: 7 });
+  assert.equal(invalidFloor.status, 400);
+});
+
+test('level and column deletion compact indexes and audit box label relocations', async () => {
+  const { rack, level, column } = await createRack();
+  const secondLevel = await admin.post(`/api/layout/racks/${rack.id}/levels`).send({});
+  const thirdLevel = await admin.post(`/api/layout/racks/${rack.id}/levels`).send({});
+  const secondColumn = await admin.post(`/api/layout/racks/${rack.id}/columns`).send({});
+  const thirdColumn = await admin.post(`/api/layout/racks/${rack.id}/columns`).send({});
+  const levelBox = await admin.post('/api/boxes').send({
+    slot_level_id: thirdLevel.body.id, slot_column_id: column.id, item_name: 'Upper part', quantity: 1
+  });
+  const columnBox = await admin.post('/api/boxes').send({
+    slot_level_id: level.id, slot_column_id: thirdColumn.body.id, item_name: 'Side part', quantity: 1
+  });
+
+  const removedLevel = await admin.delete(`/api/layout/levels/${secondLevel.body.id}`);
+  assert.equal(removedLevel.status, 200);
+  const levelDeleteAt = db.prepare("SELECT at FROM events WHERE entity = 'level' AND action = 'delete' ORDER BY id DESC").get().at;
+  const historical = await admin.get(`/api/history/floors/1`).query({ at: levelDeleteAt });
+  assert.equal(historical.status, 200);
+  assert.deepEqual(historical.body.floor.racks[0].levels.map((entry) => entry.idx), [1, 2]);
+  const levelRelocation = db.prepare("SELECT before_json, after_json FROM events WHERE entity = 'box' AND action = 'relocate_label' AND entity_id = ?")
+    .get(String(levelBox.body.box.id));
+  assert.equal(JSON.parse(levelRelocation.before_json).location_code, 'B1 · F1 · R1-C1-C');
+  assert.equal(JSON.parse(levelRelocation.after_json).location_code, 'B1 · F1 · R1-C1-B');
+  assert.deepEqual(db.prepare('SELECT idx FROM levels WHERE rack_id = ? ORDER BY idx').all(rack.id), [{ idx: 1 }, { idx: 2 }]);
+
+  const removedColumn = await admin.delete(`/api/layout/columns/${secondColumn.body.id}`);
+  assert.equal(removedColumn.status, 200);
+  const columnRelocation = db.prepare("SELECT before_json, after_json FROM events WHERE entity = 'box' AND action = 'relocate_label' AND entity_id = ? ORDER BY id DESC")
+    .get(String(columnBox.body.box.id));
+  assert.equal(JSON.parse(columnRelocation.before_json).location_code, 'B1 · F1 · R1-C3-A');
+  assert.equal(JSON.parse(columnRelocation.after_json).location_code, 'B1 · F1 · R1-C2-A');
+  assert.equal(db.prepare('SELECT idx FROM columns WHERE rack_id = ? AND id = ?').get(rack.id, thirdColumn.body.id).idx, 2);
+});
+
+test('box listing and search build location codes from joined layout data', async () => {
+  const building = await admin.post('/api/layout/buildings').send({ name: 'Auxiliary Warehouse', code: 'B2' });
+  const floor = await admin.post(`/api/layout/buildings/${building.body.id}/floors`).send({ name: 'Upper', code: 'F3' });
+  const rack = await admin.post(`/api/layout/floors/${floor.body.id}/racks`).send({ code: 'R7' });
+  await admin.post(`/api/layout/racks/${rack.body.id}/levels`).send({});
+  const level = await admin.post(`/api/layout/racks/${rack.body.id}/levels`).send({});
+  await admin.post(`/api/layout/racks/${rack.body.id}/columns`).send({});
+  const column = await admin.post(`/api/layout/racks/${rack.body.id}/columns`).send({});
+  const created = await admin.post('/api/boxes').send({
+    slot_level_id: level.body.id, slot_column_id: column.body.id,
+    item_name: 'Drive chain', size: 'standard', color: 'black', quantity: 4
+  });
+  assert.equal(created.status, 201);
+
+  const locationLookups = [];
+  const originalPrepare = db.prepare;
+  db.prepare = function (sql) {
+    if (/FROM levels l\s+JOIN racks r/.test(sql)) locationLookups.push(sql);
+    return originalPrepare.call(db, sql);
+  };
+  let boxes;
+  let search;
+  try {
+    boxes = await admin.get('/api/boxes');
+    search = await admin.get('/api/search').query({ q: 'Drive chain' });
+  } finally {
+    delete db.prepare;
+  }
+  assert.equal(locationLookups.length, 0, 'listing and search should not issue per-box location lookups');
+  assert.equal(boxes.status, 200);
+  const listedBox = boxes.body.boxes.find((box) => box.id === created.body.box.id);
+  assert.equal(listedBox.location_code, 'B2 · F3 · R7-C2-B');
+  assert.deepEqual(Object.keys(listedBox).sort(), [
+    'box_code', 'color', 'column_idx', 'id', 'item_name', 'level_idx', 'location_code',
+    'quantity', 'rack_id', 'size', 'slot_column_id', 'slot_level_id', 'updated_at', 'updated_by'
+  ].sort());
+
+  assert.equal(search.status, 200);
+  assert.deepEqual(search.body.results[0], {
+    item_name: 'Drive chain',
+    size: 'standard',
+    color: 'black',
+    quantity: 4,
+    locations: [{
+      box_id: created.body.box.id,
+      box_code: created.body.box.box_code,
+      quantity: 4,
+      location_code: 'B2 · F3 · R7-C2-B',
+      building_id: building.body.id,
+      floor_id: floor.body.id,
+      rack_id: rack.body.id,
+      level_id: level.body.id,
+      column_id: column.body.id
+    }],
+    result_number: 1
+  });
+});
+
 test('each box create, edit, and clear write appends one event with the matching snapshots', async () => {
   const { column, level } = await createRack();
   const beforeCreate = db.prepare("SELECT COUNT(*) AS count FROM events WHERE entity = 'box'").get().count;

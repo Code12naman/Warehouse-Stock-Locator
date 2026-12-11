@@ -1,7 +1,9 @@
 const { afterEach, beforeEach, test } = require('node:test');
 const assert = require('node:assert/strict');
 const request = require('supertest');
-const { createDatabase } = require('../src/db');
+const Database = require('better-sqlite3');
+const { createDatabase, migrateEventSlots } = require('../src/db');
+const { writeEvent } = require('../src/audit');
 const { createApp } = require('../src/server');
 
 let db;
@@ -115,6 +117,73 @@ test('slot timeline is ordered newest first and includes actor and snapshots', a
   assert.equal(timeline.body.events[0].username, 'warehouse.admin');
   assert.equal(timeline.body.events[0].before.quantity, 3);
   assert.equal(timeline.body.events[0].after.quantity, 4);
+});
+
+test('timeline rejects timestamps without a timezone', async () => {
+  const naive = await agent.get('/api/history/timeline')
+    .query({ level_id: slot.level.id, column_id: slot.column.id, at: '2026-01-01T10:00:00' });
+  assert.equal(naive.status, 400);
+  const zoned = await agent.get('/api/history/timeline')
+    .query({ level_id: slot.level.id, column_id: slot.column.id, at: '2026-01-01T10:00:00Z' });
+  assert.equal(zoned.status, 200);
+});
+
+test('changed slots use the supplied local-day start across a UTC date boundary', () => {
+  const historyDb = createDatabase(':memory:');
+  try {
+    const records = [
+      ['building', 1, { id: 1, name: 'Main', code: 'B1' }],
+      ['floor', 2, { id: 2, building_id: 1, name: 'Ground', code: 'F1' }],
+      ['rack', 3, { id: 3, floor_id: 2, code: 'R1', position: 1 }],
+      ['level', 4, { id: 4, rack_id: 3, idx: 1 }],
+      ['column', 5, { id: 5, rack_id: 3, idx: 1 }]
+    ];
+    for (const [entity, id, after] of records) {
+      writeEvent(historyDb, { action: 'create', entity, entityId: id, after, at: '2026-12-10T19:00:00.000Z' });
+    }
+    writeEvent(historyDb, {
+      action: 'create', entity: 'box', entityId: 6,
+      after: { id: 6, slot_level_id: 4, slot_column_id: 5, item_name: 'Part', quantity: 1 },
+      at: '2026-12-10T20:00:00.000Z'
+    });
+    const { reconstructFloor } = require('../src/history');
+    const history = reconstructFloor(historyDb, 2, '2026-12-11T05:00:00.000Z', '2026-12-10T18:30:00.000Z');
+    assert.deepEqual(history.changedSlots, ['4-5']);
+  } finally {
+    historyDb.close();
+  }
+});
+
+test('legacy box events are backfilled into indexed slot columns without weakening append-only triggers', () => {
+  const legacyDb = new Database(':memory:');
+  legacyDb.exec(`
+    CREATE TABLE events (
+      id INTEGER PRIMARY KEY, at TEXT NOT NULL, user_id INTEGER, action TEXT NOT NULL,
+      entity TEXT NOT NULL, entity_id TEXT NOT NULL, location_code TEXT,
+      before_json TEXT, after_json TEXT
+    );
+    CREATE TRIGGER events_no_update BEFORE UPDATE ON events BEGIN
+      SELECT RAISE(ABORT, 'events are append-only');
+    END;
+    INSERT INTO events (at, action, entity, entity_id, before_json, after_json)
+    VALUES ('2026-01-01T00:00:00.000Z', 'update', 'box', '1',
+      '{"slot_level_id":2,"slot_column_id":3}',
+      '{"slot_level_id":4,"slot_column_id":5}');
+  `);
+  try {
+    migrateEventSlots(legacyDb);
+    const event = legacyDb.prepare('SELECT * FROM events WHERE id = 1').get();
+    assert.equal(event.slot_level_id, 4);
+    assert.equal(event.slot_column_id, 5);
+    assert.equal(event.prev_slot_level_id, 2);
+    assert.equal(event.prev_slot_column_id, 3);
+    const indexes = legacyDb.prepare('PRAGMA index_list(events)').all().map((index) => index.name);
+    assert.ok(indexes.includes('idx_events_slot'));
+    assert.ok(indexes.includes('idx_events_prev_slot'));
+    assert.throws(() => legacyDb.prepare('UPDATE events SET action = ? WHERE id = 1').run('changed'), /append-only/);
+  } finally {
+    legacyDb.close();
+  }
 });
 
 test('empty parent deletion cascades through layout and appends deletion events', async () => {

@@ -7,10 +7,20 @@ function createBoxesRouter(db, auth, role) {
 
   router.get('/', auth, role('admin', 'manager', 'viewer'), (req, res) => {
     const boxes = db.prepare(`
-      SELECT bx.*, l.rack_id, c.idx AS column_idx, l.idx AS level_idx
+      SELECT bx.*, l.rack_id, c.idx AS column_idx, l.idx AS level_idx,
+        b.code AS building_code, f.code AS floor_code, r.code AS rack_code,
+        c.rack_id AS column_rack_id
       FROM boxes bx JOIN levels l ON l.id = bx.slot_level_id
-      JOIN columns c ON c.id = bx.slot_column_id ORDER BY bx.item_name, bx.id
-    `).all().map((box) => ({ ...box, location_code: formatLocation(locationForSlot(db, box.slot_level_id, box.slot_column_id)) }));
+      JOIN racks r ON r.id = l.rack_id JOIN floors f ON f.id = r.floor_id
+      JOIN buildings b ON b.id = f.building_id
+      JOIN columns c ON c.id = bx.slot_column_id
+      ORDER BY bx.item_name, bx.id
+    `).all().map(({ building_code, floor_code, rack_code, column_rack_id, ...box }) => ({
+      ...box,
+      location_code: column_rack_id === box.rack_id
+        ? formatLocation({ building_code, floor_code, rack_code, column_idx: box.column_idx, level_idx: box.level_idx })
+        : null
+    }));
     res.json({ boxes });
   });
 

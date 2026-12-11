@@ -1,6 +1,7 @@
 const crypto = require('node:crypto');
 const express = require('express');
 const { writeEvent } = require('../audit');
+const { createRateLimiter } = require('../rateLimit');
 const {
   cookieOptions,
   hashPassword,
@@ -15,12 +16,13 @@ const PASSWORD_MIN = 10;
 
 function createAuthRouter(db) {
   const router = express.Router();
+  const limitAuthAttempts = createRateLimiter({ limit: 20, windowMs: 60_000 });
 
   router.get('/setup', (req, res) => {
     res.json({ setupRequired: db.prepare('SELECT COUNT(*) AS count FROM users').get().count === 0 });
   });
 
-  router.post('/setup', async (req, res, next) => {
+  router.post('/setup', limitAuthAttempts, async (req, res, next) => {
     try {
       if (db.prepare('SELECT COUNT(*) AS count FROM users').get().count !== 0) {
         return res.status(409).json({ error: 'Initial setup has already been completed.' });
@@ -47,7 +49,7 @@ function createAuthRouter(db) {
     }
   });
 
-  router.post('/login', async (req, res, next) => {
+  router.post('/login', limitAuthAttempts, async (req, res, next) => {
     try {
       const { username, password } = req.body || {};
       if (typeof username !== 'string' || typeof password !== 'string') {
@@ -58,28 +60,15 @@ function createAuthRouter(db) {
         await verifyPassword(password, '0'.repeat(128), '0'.repeat(32));
         return res.status(401).json({ error: 'Incorrect username or password.' });
       }
-      if (user.locked_until && Date.parse(user.locked_until) > Date.now()) {
-        return res.status(423).json({ error: 'Account locked. Try again shortly.', lockedUntil: user.locked_until });
-      }
-      if (user.locked_until) db.prepare('UPDATE users SET locked_until = NULL WHERE id = ?').run(user.id);
-      if (!await verifyPassword(password, user.pass_hash, user.salt)) {
-        const outcome = db.transaction(() => {
-          const current = db.prepare('SELECT failed_count, locked_until FROM users WHERE id = ?').get(user.id);
-          if (current.locked_until && Date.parse(current.locked_until) > Date.now()) {
-            return { lockedUntil: current.locked_until };
-          }
-          const failedCount = current.failed_count + 1;
-          const lockedUntil = failedCount >= 5 ? new Date(Date.now() + 60_000).toISOString() : null;
-          db.prepare('UPDATE users SET failed_count = ?, locked_until = ? WHERE id = ?')
-            .run(lockedUntil ? 0 : failedCount, lockedUntil, user.id);
-          return { lockedUntil };
-        })();
-        return res.status(outcome.lockedUntil ? 423 : 401).json({
-          error: outcome.lockedUntil ? 'Account locked for 60 seconds.' : 'Incorrect username or password.',
-          ...(outcome.lockedUntil ? { lockedUntil: outcome.lockedUntil } : {})
-        });
-      }
-      db.prepare('UPDATE users SET failed_count = 0, locked_until = NULL WHERE id = ?').run(user.id);
+      if (!reservePasswordAttempt(db, user.id)) return incorrectCredentials(res);
+      if (!await verifyPassword(password, user.pass_hash, user.salt)) return incorrectCredentials(res);
+      const unlocked = db.transaction(() => {
+        const current = db.prepare('SELECT locked_until FROM users WHERE id = ?').get(user.id);
+        if (isLocked(current.locked_until)) return false;
+        db.prepare('UPDATE users SET failed_count = 0, locked_until = NULL WHERE id = ?').run(user.id);
+        return true;
+      })();
+      if (!unlocked) return incorrectCredentials(res);
       return createSession(db, user, res, '#find');
     } catch (error) {
       return next(error);
@@ -107,21 +96,26 @@ function createAuthRouter(db) {
         return res.status(400).json({ error: `Password must be at least ${PASSWORD_MIN} characters.` });
       }
       const stored = db.prepare('SELECT pass_hash, salt FROM users WHERE id = ?').get(req.user.user_id);
-      if (!(await verifyPassword(currentPassword || '', stored.pass_hash, stored.salt))) {
+      if (!reservePasswordAttempt(db, req.user.user_id)) return res.status(401).json({ error: 'Current password is incorrect.' });
+      if (!(await verifyPassword(typeof currentPassword === 'string' ? currentPassword : '', stored.pass_hash, stored.salt))) {
         return res.status(401).json({ error: 'Current password is incorrect.' });
       }
       const { hash, salt } = await hashPassword(newPassword);
       const before = db.prepare('SELECT username, role, must_change_pw FROM users WHERE id = ?').get(req.user.user_id);
       const changePassword = db.transaction(() => {
+        const current = db.prepare('SELECT locked_until FROM users WHERE id = ?').get(req.user.user_id);
+        if (isLocked(current.locked_until)) return false;
         db.prepare('UPDATE users SET pass_hash = ?, salt = ?, must_change_pw = 0, failed_count = 0, locked_until = NULL WHERE id = ?')
           .run(hash, salt, req.user.user_id);
+        db.prepare('DELETE FROM sessions WHERE user_id = ? AND token != ?').run(req.user.user_id, req.user.token);
         writeEvent(db, {
           userId: req.user.user_id, action: 'change_password', entity: 'user', entityId: req.user.user_id,
           before: { id: req.user.user_id, ...before },
           after: { id: req.user.user_id, ...before, must_change_pw: false }
         });
+        return true;
       });
-      changePassword();
+      if (!changePassword()) return res.status(401).json({ error: 'Current password is incorrect.' });
       res.json({ ok: true });
     } catch (error) {
       next(error);
@@ -165,16 +159,26 @@ function createAuthRouter(db) {
   router.patch('/crew/:id/role', requireAuth(db), requireRole('admin'), (req, res) => {
     const { role } = req.body || {};
     if (!['admin', 'manager', 'viewer'].includes(role)) return res.status(400).json({ error: 'Choose a valid role.' });
-    const before = db.prepare('SELECT id, username, role, must_change_pw FROM users WHERE id = ?').get(req.params.id);
-    if (!before) return res.status(404).json({ error: 'Account not found.' });
+    const userId = Number(req.params.id);
+    if (!Number.isSafeInteger(userId) || userId < 1 || !/^[1-9]\d*$/.test(req.params.id)) {
+      return res.status(400).json({ error: 'Account ID must be a positive integer.' });
+    }
     const updateRole = db.transaction(() => {
+      const before = db.prepare('SELECT id, username, role, must_change_pw FROM users WHERE id = ?').get(userId);
+      if (!before) return { status: 404, error: 'Account not found.' };
+      if (before.role === 'admin' && role !== 'admin' &&
+        db.prepare("SELECT COUNT(*) AS count FROM users WHERE role = 'admin'").get().count <= 1) {
+        return { status: 409, error: 'At least one administrator is required.' };
+      }
       db.prepare('UPDATE users SET role = ? WHERE id = ?').run(role, before.id);
       writeEvent(db, {
         userId: req.user.user_id, action: 'change_role', entity: 'user', entityId: before.id,
         before, after: { ...before, role }
       });
+      return { status: 200 };
     });
-    updateRole();
+    const result = updateRole();
+    if (result.status !== 200) return res.status(result.status).json({ error: result.error });
     res.json({ ok: true });
   });
 
@@ -206,6 +210,28 @@ function createAuthRouter(db) {
   });
 
   return router;
+}
+
+function reservePasswordAttempt(db, userId) {
+  return db.transaction(() => {
+    const current = db.prepare('SELECT failed_count, locked_until FROM users WHERE id = ?').get(userId);
+    if (!current) return false;
+    if (isLocked(current.locked_until)) return false;
+    const failedCount = current.locked_until ? 0 : current.failed_count;
+    const nextCount = failedCount + 1;
+    const lockedUntil = nextCount >= 5 ? new Date(Date.now() + 60_000).toISOString() : null;
+    db.prepare('UPDATE users SET failed_count = ?, locked_until = ? WHERE id = ?')
+      .run(nextCount, lockedUntil, userId);
+    return !lockedUntil;
+  })();
+}
+
+function isLocked(lockedUntil) {
+  return Boolean(lockedUntil && Date.parse(lockedUntil) > Date.now());
+}
+
+function incorrectCredentials(res) {
+  return res.status(401).json({ error: 'Incorrect username or password.' });
 }
 
 function validateCredentials(username, password) {

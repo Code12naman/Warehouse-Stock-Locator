@@ -1,6 +1,6 @@
 const { formatLocation } = require('./location');
 
-function reconstructFloor(db, floorId, at) {
+function reconstructFloor(db, floorId, at, dayStart) {
   const state = {
     buildings: new Map(),
     floors: new Map(),
@@ -10,6 +10,7 @@ function reconstructFloor(db, floorId, at) {
     boxes: new Map()
   };
   const changedSlots = new Set();
+  const changedSince = dayStart ? Date.parse(dayStart) : Date.parse(at) - 24 * 60 * 60 * 1000;
   const events = db.prepare('SELECT * FROM events WHERE at <= ? ORDER BY at, id').all(at);
   for (const event of events) {
     const before = parse(event.before_json);
@@ -17,7 +18,7 @@ function reconstructFloor(db, floorId, at) {
     if (event.entity === 'box') {
       if (event.action === 'clear' || event.action === 'delete') state.boxes.delete(String(event.entity_id));
       else if (after) state.boxes.set(String(event.entity_id), after);
-      if (event.at.slice(0, 10) === at.slice(0, 10)) {
+      if (Date.parse(event.at) >= changedSince) {
         for (const box of [before, after]) {
           if (box && slotIsOnFloor(state, box, floorId)) {
             changedSlots.add(`${box.slot_level_id}-${box.slot_column_id}`);
@@ -69,15 +70,12 @@ function timelineForSlot(db, levelId, columnId, at = new Date().toISOString()) {
   return db.prepare(`
     SELECT e.*, u.username
     FROM events e LEFT JOIN users u ON u.id = e.user_id
-    WHERE e.entity = 'box' AND e.at <= ? ORDER BY e.at DESC, e.id DESC
-  `).all(at)
-    .filter((event) => {
-      const before = parse(event.before_json);
-      const after = parse(event.after_json);
-      return [before, after].some((box) =>
-        box && Number(box.slot_level_id) === Number(levelId) && Number(box.slot_column_id) === Number(columnId));
-    })
-    .map((event) => ({
+    WHERE e.entity = 'box' AND e.at <= ? AND (
+      (e.slot_level_id = ? AND e.slot_column_id = ?)
+      OR (e.prev_slot_level_id = ? AND e.prev_slot_column_id = ?)
+    )
+    ORDER BY e.at DESC, e.id DESC
+  `).all(at, levelId, columnId, levelId, columnId).map((event) => ({
       id: event.id,
       at: event.at,
       username: event.username,
